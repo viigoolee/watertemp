@@ -1,0 +1,68 @@
+name: Sync Beijing Water Temp to CF KV
+
+on:
+  schedule:
+    - cron: '*/30 * * * *' # 每 30 分钟运行一次（也可改为 '0 * * * *' 每小时）
+  workflow_dispatch:        # 支持在 GitHub 页面手动点一次立即测试
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch CNEMC & Push to Cloudflare KV
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          node -e '
+          (async () => {
+            let data = null;
+            for (let i = 0; i < 3; i++) {
+              try {
+                const res = await fetch("https://szzdjc.cnemc.cn:8070/GJZ/Ajax/Publish.ashx", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Origin": "https://szzdjc.cnemc.cn:8070",
+                    "Referer": "https://szzdjc.cnemc.cn:8070/GJZ/Business/Publish/RealDatas.html",
+                    "X-Requested-With": "XMLHttpRequest"
+                  },
+                  body: "action=getRealDatas&AreaID=110000&RiverID=&MNName=&PageIndex=1&PageSize=50",
+                  signal: AbortSignal.timeout(20000)
+                });
+                const json = await res.json();
+                if (json && Array.isArray(json.tbody) && json.tbody.length > 0) {
+                  data = json;
+                  break;
+                }
+                console.warn("Attempt", i + 1, "empty:", JSON.stringify(json).slice(0, 120));
+              } catch (e) {
+                console.warn("Attempt", i + 1, "err:", e.message);
+              }
+              await new Promise(r => setTimeout(r, 2000));
+            }
+
+            if (!data) {
+              console.error("Failed to fetch valid CNEMC data");
+              process.exit(1);
+            }
+
+            const kvUrl = `https://api.cloudflare.com/client/v4/accounts/${process.env.CF_ACCOUNT_ID}/storage/kv/namespaces/${process.env.CF_KV_NAMESPACE_ID}/values/beijing_stations`;
+            const kvRes = await fetch(kvUrl, {
+              method: "PUT",
+              headers: {
+                "Authorization": `Bearer ${process.env.CF_API_TOKEN}`,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify(data)
+            });
+            const kvText = await kvRes.text();
+            if (!kvRes.ok) {
+              console.error("KV PUT failed:", kvRes.status, kvText);
+              process.exit(1);
+            }
+            console.log("Synced stations:", data.tbody.length, "KV result:", kvText);
+          })();
+          '
