@@ -1,0 +1,44 @@
+name: Test CNEMC Direct Connection
+
+on:
+  workflow_dispatch: # 仅手动触发
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test fetch szzdjc.cnemc.cn:8070
+        run: |
+          node -e '
+          (async () => {
+            const t0 = Date.now();
+            try {
+              const res = await fetch("https://szzdjc.cnemc.cn:8070/GJZ/Ajax/Publish.ashx", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                  "Origin": "https://szzdjc.cnemc.cn:8070",
+                  "Referer": "https://szzdjc.cnemc.cn:8070/GJZ/Business/Publish/RealDatas.html",
+                  "X-Requested-With": "XMLHttpRequest"
+                },
+                body: "action=getRealDatas&AreaID=110000&RiverID=&MNName=&PageIndex=1&PageSize=50",
+                signal: AbortSignal.timeout(20000)
+              });
+              const text = await res.text();
+              console.log("HTTP:", res.status, "Time:", Date.now() - t0, "ms");
+              const json = JSON.parse(text);
+              console.log("Records:", json.tbody?.length ?? 0);
+              if (json.tbody?.length) {
+                for (const r of json.tbody.slice(0, 3)) {
+                  console.log(r[2], r[3], r[5].replace(/<[^>]+>/g, ""));
+                }
+              } else {
+                console.log("Raw:", text.slice(0, 200));
+              }
+            } catch (e) {
+              console.error("Failed after", Date.now() - t0, "ms:", e.message, e.cause?.code || "");
+              process.exit(1);
+            }
+          })();
+          '
