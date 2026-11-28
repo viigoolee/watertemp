@@ -30,7 +30,7 @@ jobs:
                     "X-Requested-With": "XMLHttpRequest"
                   },
                   body: "action=getRealDatas&AreaID=110000&RiverID=&MNName=&PageIndex=1&PageSize=50",
-                  signal: AbortSignal.timeout(20000)
+                  signal: AbortSignal.timeout(90000)
                 });
                 const json = await res.json();
                 if (json && Array.isArray(json.tbody) && json.tbody.length > 0) {
