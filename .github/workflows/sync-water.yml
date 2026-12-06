@@ -1,21 +1,31 @@
-name: Sync Beijing Water Temp to CF KV
+name: Sync Beijing Water Temp to CF KV & Archive
 
 on:
   schedule:
     - cron: '45 * * * *' # 每小时第 45 分钟运行一次
   workflow_dispatch:        # 支持在 GitHub 页面手动点一次立即测试
 
+permissions:
+  contents: write           # 允许 workflow 将归档数据提交回仓库
+
+concurrency:
+  group: sync-water
+  cancel-in-progress: false # 避免手动触发与定时任务同时运行导致 git push 冲突
+
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Fetch CNEMC & Push to Cloudflare KV
-        env:
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1    # 浅克隆，避免以后历史变多拖慢速度
+
+      - name: Fetch CNEMC Data
         run: |
-          node -e '
+          node << 'EOF'
+          const fs = require("fs");
+
           (async () => {
             let data = null;
             for (let i = 0; i < 3; i++) {
@@ -49,6 +59,24 @@ jobs:
               process.exit(1);
             }
 
+            fs.writeFileSync("/tmp/cnemc.json", JSON.stringify(data));
+            console.log("Fetched stations:", data.tbody.length);
+          })();
+          EOF
+
+      - name: Push to Cloudflare KV
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: |
+          node << 'EOF'
+          const fs = require("fs");
+
+          (async () => {
+            const raw = fs.readFileSync("/tmp/cnemc.json", "utf8");
+            const data = JSON.parse(raw);
+
             const kvUrl = `https://api.cloudflare.com/client/v4/accounts/${process.env.CF_ACCOUNT_ID}/storage/kv/namespaces/${process.env.CF_KV_NAMESPACE_ID}/values/beijing_stations`;
             const kvRes = await fetch(kvUrl, {
               method: "PUT",
@@ -56,7 +84,7 @@ jobs:
                 "Authorization": `Bearer ${process.env.CF_API_TOKEN}`,
                 "Content-Type": "application/json"
               },
-              body: JSON.stringify(data)
+              body: raw
             });
             const kvText = await kvRes.text();
             if (!kvRes.ok) {
@@ -65,4 +93,62 @@ jobs:
             }
             console.log("Synced stations:", data.tbody.length, "KV result:", kvText);
           })();
-          '
+          EOF
+
+      - name: Append to Monthly Archive (JSONL)
+        run: |
+          node << 'EOF'
+          const fs = require("fs");
+          const path = require("path");
+
+          const data = JSON.parse(fs.readFileSync("/tmp/cnemc.json", "utf8"));
+
+          // 按北京时间分目录和月份文件：data/YYYY/YYYY-MM.jsonl
+          const now = new Date();
+          const bj = new Date(now.getTime() + 8 * 60 * 60 * 1000);
+          const year = String(bj.getUTCFullYear());
+          const month = String(bj.getUTCMonth() + 1).padStart(2, "0");
+          const bjTime = bj.toISOString().replace("T", " ").slice(0, 19);
+
+          const dir = path.join("data", year);
+          const filePath = path.join(dir, `${year}-${month}.jsonl`);
+          fs.mkdirSync(dir, { recursive: true });
+
+          // 去重：对比当月文件最后一条记录的 tbody，未变化则跳过
+          const currentBody = JSON.stringify(data.tbody);
+          if (fs.existsSync(filePath)) {
+            const lines = fs.readFileSync(filePath, "utf8").trim().split("\n").filter(Boolean);
+            if (lines.length > 0) {
+              try {
+                const last = JSON.parse(lines[lines.length - 1]);
+                if (JSON.stringify(last?.data?.tbody) === currentBody) {
+                  console.log("Data unchanged since last archive, skipping:", filePath);
+                  process.exit(0);
+                }
+              } catch (e) {
+                console.warn("Could not parse last archive line, appending anyway:", e.message);
+              }
+            }
+          }
+
+          const record = {
+            fetched_at: now.toISOString(),
+            bj_time: bjTime,
+            data
+          };
+          fs.appendFileSync(filePath, JSON.stringify(record) + "\n", "utf8");
+          console.log("Archived snapshot to:", filePath);
+          EOF
+
+      - name: Commit & Push Archive
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if git diff --cached --quiet; then
+            echo "No archive changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(archive): water data $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+          git pull --rebase
+          git push
